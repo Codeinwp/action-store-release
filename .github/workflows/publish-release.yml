@@ -14,11 +14,16 @@
 #       type: plugin
 #       version: ${{ needs.build.outputs.version }}
 #       artifact-name: release-files
+#       notify-store: true   # announce it to the store (replaces action-store-release)
 #
 # The workflow assumes the themeisle-release-workflow AWS role (allowed per
 # repo, tag refs only), stages intake/, calls the publisher (/publish,
 # /promote), and verifies the release through the public catalog API.
-# Store notification stays in the caller until the OIDC receiver ships.
+# With notify-store, a second job then announces the published release to
+# the store's OIDC receiver (POST /wp-json/edd-so/v1/release). The store
+# maps the product to its download through the repository's signed
+# release_product property, and turns the download's shared-secret path
+# off on the first release it receives this way.
 # Contract: themeisle-lambda-functions docs/release-catalog.md.
 #
 # Inputs and git-derived values reach shell ONLY through env vars (never
@@ -56,6 +61,21 @@ on:
         required: false
         type: string
         default: ''
+      notify-store:
+        description: 'Announce the published release to the store (version and changelog)'
+        required: false
+        type: boolean
+        default: false
+      store-strip-lines:
+        description: 'Leading lines of the pushed commit message left out of the store changelog'
+        required: false
+        type: number
+        default: 4
+      store-no-notes:
+        description: 'Send the store an empty changelog entry instead of the commit message'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   publish:
@@ -65,6 +85,8 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    outputs:
+      zip_sha256: ${{ steps.digests.outputs.zip_sha256 }}
     env:
       PUBLISHER_URL: https://tu27njhoctaxhysbli63uqffuy0dzbfu.lambda-url.us-east-1.on.aws
       RELEASES_BUCKET: themeisle-releases
@@ -208,4 +230,71 @@ jobs:
             sleep 15
           done
           echo "::error::Catalog read-back did not confirm the promoted release"
+          exit 1
+
+  store:
+    name: Announce ${{ inputs.product }} ${{ inputs.version }} to the store
+    needs: publish
+    if: ${{ inputs.notify-store }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      STORE_RELEASE_URL: https://store.themeisle.com/wp-json/edd-so/v1/release
+      PRODUCT: ${{ inputs.product }}
+      VERSION: ${{ inputs.version }}
+      CHANNEL: ${{ inputs.channel }}
+      ZIP_SHA256: ${{ needs.publish.outputs.zip_sha256 }}
+      COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+      STRIP_LINES: ${{ inputs.store-strip-lines }}
+      NO_NOTES: ${{ inputs.store-no-notes }}
+    steps:
+      - name: Build the store request
+        run: |
+          set -euo pipefail
+          [[ "$ZIP_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::The publish job reported no artifact digest"; exit 1; }
+          # The changelog entry matches what action-store-release sent: the
+          # pushed commit message without its first lines, with quotes,
+          # backslashes and carriage returns escaped (the store unescapes it).
+          # shellcheck disable=SC2016 # ${...} is a JavaScript template string.
+          node -e '
+            const lines = process.env.NO_NOTES === "true" ? [] : (process.env.COMMIT_MESSAGE || "").split(/\r?\n/);
+            const notes = lines.slice(Number(process.env.STRIP_LINES)).join("\n")
+              .replace(/\\/g, "\\\\").replace(/["\u201c\u201d]/g, "\\\"").replace(/[\u0027\u2018\u2019]/g, "\\\u0027").replace(/\r/g, "\\r");
+            const { PRODUCT: product, VERSION: version, CHANNEL: channel, ZIP_SHA256: sha } = process.env;
+            process.stdout.write(JSON.stringify({ release_id: `${product}@${version}#${sha.slice(0, 12)}`, product, version, channel, notes, no_parsing: "yes" }));
+          ' > store-request.json
+          jq '.notes |= .[0:200]' store-request.json
+
+      - name: Announce the release
+        run: |
+          set -euo pipefail
+          RESPONSE=$(curl -sS --max-time 20 -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://store.themeisle.com/release")
+          TOKEN=$(echo "$RESPONSE" | jq -r '.value // empty')
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Could not mint the store OIDC token"; exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          # The store holds a per-download lock and answers 5xx while another
+          # write runs or the catalog read fails; the write is idempotent, so
+          # those are retried. A 4xx is a refusal and fails at once.
+          for i in 1 2 3; do
+            STATUS=$(curl -s -o receipt.json -w '%{http_code}' --max-time 30 \
+              -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+              -X POST "$STORE_RELEASE_URL" --data-binary @store-request.json || echo '000')
+            cat receipt.json 2>/dev/null || true
+            echo
+            if [[ "$STATUS" =~ ^2 ]] && [ "$(jq -r '.success // false' receipt.json 2>/dev/null)" = "true" ]; then
+              echo "Store updated: ${PRODUCT} ${VERSION} ($(jq -r '.data.legacy_release // "n/a"' receipt.json) legacy path)"
+              exit 0
+            fi
+            if [[ "$STATUS" =~ ^4 ]]; then
+              echo "::error::The store refused the release (HTTP $STATUS)"; exit 1
+            fi
+            echo "Store not reached or busy (HTTP $STATUS, attempt $i)"
+            sleep 10
+          done
+          echo "::error::The store did not confirm the release"
           exit 1
